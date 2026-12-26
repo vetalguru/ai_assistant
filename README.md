@@ -36,6 +36,9 @@ this line before you start:
 COMPOSE_FILE=compose.yaml:compose.cpu.yaml
 ```
 
+The error `could not select device driver "nvidia"` means that Docker does not see the
+GPU: install the NVIDIA Container Toolkit, or use the CPU as above.
+
 ## Everyday commands
 
 | Command | What it does |
