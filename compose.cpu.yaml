@@ -1,0 +1,6 @@
+# Runs Ollama on the CPU, for a computer without an NVIDIA GPU:
+#
+#   docker compose -f compose.yaml -f compose.cpu.yaml up -d
+services:
+  ollama:
+    deploy: !reset null

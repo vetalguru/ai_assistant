@@ -1,0 +1,87 @@
+# Ollama + Open WebUI + n8n.
+#
+#   docker compose up -d     start everything
+#   docker compose down      stop everything, the data stays
+#
+# Every setting has a default. To change one, copy .env.example to .env.
+name: ai-assistant
+
+services:
+  ollama:
+    image: ollama/ollama:${OLLAMA_VERSION:-0.40.26}
+    restart: unless-stopped
+    # Ollama has no login, so its port is open to this computer only.
+    # The other services reach it inside the Compose network as ollama:11434.
+    ports:
+      - "127.0.0.1:${OLLAMA_PORT:-11434}:11434"
+    volumes:
+      - ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+      start_interval: 1s
+    # No NVIDIA GPU? Add compose.cpu.yaml, see README.md.
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:${OPEN_WEBUI_VERSION:-0.14.3}
+    restart: unless-stopped
+    depends_on:
+      ollama:
+        condition: service_healthy
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${OPEN_WEBUI_PORT:-3001}:8080"
+    environment:
+      OLLAMA_BASE_URL: http://ollama:11434
+      # Keep the session key next to the data. By default it lives inside the
+      # container, and every new container would log everybody out.
+      WEBUI_SECRET_KEY_FILE: /app/backend/data/.webui_secret_key
+    volumes:
+      - open-webui:/app/backend/data
+    # The image brings its own health check, only its timing is set here.
+    healthcheck:
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 300s
+      start_interval: 2s
+
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:${N8N_VERSION:-3.7.6}
+    restart: unless-stopped
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${N8N_PORT:-5678}:5678"
+    environment:
+      # Time zone of schedules. America/New_York is the default of n8n itself.
+      GENERIC_TIMEZONE: ${N8N_TIMEZONE:-America/New_York}
+      N8N_SECURE_COOKIE: ${N8N_SECURE_COOKIE:-true}
+      # The default "::" fails where IPv6 is switched off.
+      N8N_LISTEN_ADDRESS: 0.0.0.0
+    volumes:
+      - n8n_data:/home/node/.n8n
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:5678/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 300s
+      start_interval: 2s
+
+# The names are fixed: "ollama" and "n8n_data" are the volumes that the old
+# start scripts made, so models and workflows are picked up where they are.
+volumes:
+  ollama:
+    name: ${OLLAMA_VOLUME:-ollama}
+  open-webui:
+    name: ${OPEN_WEBUI_VOLUME:-open-webui}
+  n8n_data:
+    name: ${N8N_VOLUME:-n8n_data}
