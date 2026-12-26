@@ -1,87 +1,116 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Live load of NVIDIA and Intel GPUs in the terminal, Ctrl+C to leave.
+# Usage: scripts/gpu_status.sh [--once]
+#
+# NVIDIA needs nvidia-smi. Intel needs jq and intel_gpu_top (package
+# intel-gpu-tools), which usually works only for root: run with sudo.
 set -euo pipefail
 
-INTERVAL=2
+INTERVAL=${INTERVAL:-2}
 BAR_LENGTH=30
+RESET=$'\e[0m'
+LINE="─────────────────────────────────────────────"
 
-draw_bar() {
-    local value=$1
-    local length=$2
-    local color=$3
-    local filled=$(( value * length / 100 ))
-    local empty=$(( length - filled ))
-    printf "${color}%0.s█" $(seq 1 $filled)
-    printf "░%.0s" $(seq 1 $empty)
-    printf "\e[0m"
+# to_percent VALUE : a whole number from 0 to 100, or nothing for "[N/A]" and such
+to_percent() {
+    local value=${1//[[:space:]]/}
+    [[ "$value" =~ ^([0-9]+)([.][0-9]+)?$ ]] || return 0
+    value=$((10#${BASH_REMATCH[1]}))
+    echo "$((value > 100 ? 100 : value))"
 }
 
-# Очистка экрана один раз
-printf "\e[2J"
+# show_bar LABEL PERCENT TEXT : one line with a coloured bar
+show_bar() {
+    local percent=${2:-0} color=$'\e[1;32m' filled bar="" i
+    if ((percent > 80)); then
+        color=$'\e[1;31m'
+    elif ((percent > 50)); then
+        color=$'\e[1;33m'
+    fi
+    filled=$((percent * BAR_LENGTH / 100))
+    for ((i = 0; i < BAR_LENGTH; i++)); do
+        if ((i < filled)); then bar+="█"; else bar+="░"; fi
+    done
+    printf ' %-13s: %s[%s]%s %s\n' "$1" "$color" "$bar" "$RESET" "$3"
+}
+
+show_nvidia() {
+    local fields=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,clocks.sm,clocks.mem
+    local rows idx name util used total temp power sm mem percent memory
+    echo $'\e[1;33mNVIDIA GPUs\e[0m'
+    if ! command -v nvidia-smi >/dev/null; then
+        echo " nvidia-smi is not installed."
+        return 0
+    fi
+    if ! rows=$(nvidia-smi --query-gpu="$fields" --format=csv,noheader,nounits 2>&1); then
+        echo " nvidia-smi failed: ${rows%%$'\n'*}"
+        return 0
+    fi
+    while IFS=, read -r idx name util used total temp power sm mem; do
+        [[ -n "$name" ]] || continue
+        echo $'\e[1;36m'"[GPU$idx:$name]$RESET"
+        percent=$(to_percent "$util")
+        show_bar "GPU usage" "$percent" "${percent:-?}%"
+        memory=""
+        if [[ "$used$total" =~ ^[0-9\ ]+$ ]] && ((total > 0)); then
+            memory=$((used * 100 / total))
+        fi
+        show_bar "Memory usage" "$memory" "${used# }/${total# } MiB"
+        echo " Temperature  :$temp °C"
+        echo " Power draw   :$power W"
+        echo " Core clock   :$sm MHz"
+        echo " Memory clock :$mem MHz"
+        echo "$LINE"
+    done <<<"$rows"
+}
+
+# Reads the endless output of "intel_gpu_top -J" that was cut off by a timeout
+# and prints its last complete sample.
+last_intel_sample() {
+    awk '
+        /^[[,]*\{/ { sample = ""; inside = 1; sub(/^[[,]*/, "") }
+        inside && /^\}/ { last = sample "}"; inside = 0 }
+        inside { sample = sample $0 "\n" }
+        END { print last }
+    '
+}
+
+show_intel() {
+    local sample engines engine busy percent
+    echo $'\e[1;33mIntel GPU\e[0m'
+    if ! command -v intel_gpu_top >/dev/null || ! command -v jq >/dev/null; then
+        echo " Not shown: install intel-gpu-tools and jq."
+        return 0
+    fi
+    # intel_gpu_top never ends by itself, so the timeout is expected.
+    sample=$({ timeout 1.5 intel_gpu_top -J -s 500 2>/dev/null || true; } | last_intel_sample)
+    engines=$(jq -r '.engines // {} | to_entries[] | "\(.key)\t\(.value.busy)"' <<<"$sample" 2>/dev/null) || true
+    if [[ -z "$engines" ]]; then
+        echo " No data. No Intel GPU, or run this script with sudo."
+        return 0
+    fi
+    while IFS=$'\t' read -r engine busy; do
+        percent=$(to_percent "$busy")
+        show_bar "$engine" "$percent" "${percent:-?}%"
+    done <<<"$engines"
+    echo " Frequency    : $(jq -r '.frequency.actual // "?" | if type == "number" then round else . end' <<<"$sample") MHz"
+}
+
+show_all() {
+    echo $'\e[1;34m'"🖥 GPU status$RESET"
+    echo
+    show_nvidia
+    show_intel
+}
+
+if [[ "${1:-}" == "--once" ]]; then
+    show_all
+    exit 0
+fi
 
 while true; do
-    printf "\e[H"
-    echo -e "\e[1;34m🖥 Live GPU Dashboard (NVIDIA + Intel iGPU, refresh every ${INTERVAL}s)\e[0m"
-    echo
-
-    # --- NVIDIA GPUs ---
-    if command -v nvidia-smi &>/dev/null; then
-        echo -e "\e[1;33mNVIDIA GPUs\e[0m"
-        nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,clocks.sm,clocks.mem --format=csv,noheader,nounits | \
-        while IFS=',' read -r IDX NAME GPU_UTIL MEM_USED MEM_TOTAL TEMP POWER SM_CLOCK MEM_CLOCK; do
-            GPU_COLOR="\e[1;32m"
-            (( GPU_UTIL>50 )) && GPU_COLOR="\e[1;33m"
-            (( GPU_UTIL>80 )) && GPU_COLOR="\e[1;31m"
-
-            MEM_PERCENT=$(( MEM_USED*100/MEM_TOTAL ))
-            MEM_COLOR="\e[1;32m"
-            (( MEM_PERCENT>50 )) && MEM_COLOR="\e[1;33m"
-            (( MEM_PERCENT>80 )) && MEM_COLOR="\e[1;31m"
-
-            BAR_GPU=$(draw_bar $GPU_UTIL $BAR_LENGTH $GPU_COLOR)
-            BAR_MEM=$(draw_bar $MEM_PERCENT $BAR_LENGTH $MEM_COLOR)
-
-            echo -e "\e[1;36m[GPU$IDX: $NAME]\e[0m"
-            echo -e " GPU Usage   : ${GPU_COLOR}[${BAR_GPU}]\e[0m $GPU_UTIL%"
-            echo -e " Memory Usage: ${MEM_COLOR}[${BAR_MEM}]\e[0m ${MEM_USED}/${MEM_TOTAL} MiB"
-            echo -e " Temperature : ${TEMP}°C"
-            echo -e " Power Draw  : ${POWER} W"
-            echo -e " Core Clock  : ${SM_CLOCK} MHz"
-            echo -e " Memory Clock: ${MEM_CLOCK} MHz"
-            echo "─────────────────────────────────────────────"
-        done
-    else
-        echo "No NVIDIA GPU detected."
-    fi
-
-    # --- Intel iGPU ---
-    echo -e "\e[1;33mIntegrated GPU (Intel HD 4600)\e[0m"
-    if command -v intel_gpu_top &>/dev/null; then
-        JSON=$(timeout 1s intel_gpu_top -J 2>/dev/null || echo "[]")
-
-        # Движки Render, Blitter, Video/Decoder, Video/Encoder
-        for ENGINE in "Render/3D" "Blitter" "Video/Decoder" "Video/Encoder"; do
-            VALUE=$(jq -r --arg eng "$ENGINE" '.[] | select(.engine==$eng) | .busy' <<< "$JSON" 2>/dev/null || echo 0)
-            VALUE=${VALUE:-0}
-            (( VALUE<0 )) && VALUE=0
-            (( VALUE>100 )) && VALUE=100
-
-            COLOR="\e[1;32m"
-            (( VALUE>50 )) && COLOR="\e[1;33m"
-            (( VALUE>80 )) && COLOR="\e[1;31m"
-
-            echo -ne " $ENGINE Usage: "
-            draw_bar $VALUE $BAR_LENGTH $COLOR
-            echo " $VALUE%"
-        done
-
-        # Частота ядра
-        CORE_FREQ=$(cat /sys/class/drm/card0/gt_max_freq_mhz 2>/dev/null || echo "N/A")
-        echo " Core Frequency: ${CORE_FREQ} MHz"
-
-    else
-        echo " Intel iGPU tools not installed. Install with: sudo apt install intel-gpu-tools"
-    fi
-
-    echo "─────────────────────────────────────────────"
-    sleep $INTERVAL
+    # Collect first, then draw at once: the screen does not flicker.
+    SCREEN=$(show_all)
+    printf '\e[H\e[2J%s\n' "$SCREEN"
+    sleep "$INTERVAL"
 done
