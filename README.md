@@ -141,3 +141,8 @@ tests/migration.sh        # the move from the old scripts
 The last two use their own containers, volumes and ports, and clean up after themselves.
 CI runs all of them on every change. It has no GPU, so the GPU part is checked only by
 hand.
+
+## License
+
+[MIT](LICENSE) for the files in this repository. Ollama, Open WebUI, n8n and the models
+have licenses of their own.
